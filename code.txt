@@ -1,0 +1,280 @@
+.
+├── activate.sh
+├── code.txt
+├── publish_custom.py
+├── publisher.py
+├── pyproject.toml
+├── README.md
+├── subscribe_custom.py
+├── subscriber.py
+└── uv.lock
+
+1 directory, 9 files
+=====================================
+File: ./README.md
+=====================================
+# Zenoh Camera Streaming with Latency Measurement
+
+Simple Zenoh pub/sub scripts for streaming camera images with timestamp-based latency measurement.
+
+## Features
+
+- Real-time camera capture using OpenCV
+- Image streaming via Zenoh pub/sub
+- Nanosecond precision timestamp attachment
+- Live latency measurement and display
+- JPEG compression for efficient transmission
+
+## Setup
+
+Install dependencies:
+
+```bash
+uv sync
+```
+
+## Usage
+
+### Method 1: Separate terminals
+
+Terminal 1 (Publisher):
+```bash
+python publisher.py
+```
+
+Terminal 2 (Subscriber):
+```bash
+python subscriber.py
+```
+
+### Method 2: Using the runner script
+
+```bash
+# Publisher only
+python run_demo.py pub
+
+# Subscriber only
+python run_demo.py sub
+
+# Both processes
+python run_demo.py both
+```
+
+## How it works
+
+1. **Publisher** (`publisher.py`):
+   - Captures frames from camera (default: index 0)
+   - Attaches nanosecond timestamp to each frame
+   - Compresses frames as JPEG
+   - Publishes via Zenoh on topic `camera/image`
+
+2. **Subscriber** (`subscriber.py`):
+   - Receives frames from Zenoh topic
+   - Calculates latency by comparing timestamps
+   - Displays frames with live latency overlay
+   - Prints periodic latency statistics
+   - Shows final statistics on exit
+
+## Controls
+
+- Press 'q' in any camera window to quit
+- Ctrl+C to interrupt the processes
+
+=====================================
+File: ./activate.sh
+=====================================
+source .venv/bin/activate
+
+
+=====================================
+File: ./publish_custom.py
+=====================================
+import time
+import struct
+from multiprocessing.shared_memory import SharedMemory
+
+SHM_NAME = "custom_ipc_shm"
+SHM_SIZE = 16  # 8 bytes seq counter + 8 bytes timestamp
+
+# Create shared memory (clean up stale segment if it exists)
+try:
+    shm = SharedMemory(name=SHM_NAME, create=True, size=SHM_SIZE)
+except FileExistsError:
+    old = SharedMemory(name=SHM_NAME, create=False)
+    old.close()
+    old.unlink()
+    shm = SharedMemory(name=SHM_NAME, create=True, size=SHM_SIZE)
+
+print(f"Publishing on shared memory '{SHM_NAME}'...")
+
+try:
+    seq = 0
+    while True:
+        time.sleep(0.001)
+        ts = time.time()
+        struct.pack_into("d", shm.buf, 8, ts)  # write timestamp first
+        seq += 1
+        struct.pack_into("Q", shm.buf, 0, seq)  # then write sequence counter
+except KeyboardInterrupt:
+    print("\nStopping publisher.")
+finally:
+    shm.close()
+    shm.unlink()
+
+
+=====================================
+File: ./publisher.py
+=====================================
+import numpy as np
+import zenoh
+import time
+
+with zenoh.open(zenoh.Config()) as session:
+    provider = zenoh.shm.ShmProvider.default_backend(1024 * 1024)
+    pub = session.declare_publisher("hoge")
+    while True:
+        time.sleep(0.001)
+        policy = zenoh.shm.BlockOn(zenoh.shm.GarbageCollect())
+        ts = time.time() 
+        b = np.array(ts).tobytes()
+        sbuf = provider.alloc(len(b), policy=policy)
+        sbuf[:] = b
+        pub.put(sbuf)
+
+
+=====================================
+File: ./pyproject.toml
+=====================================
+[project]
+name = "zenoh-shm-experiment"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "eclipse-zenoh>=1.7.2",
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+]
+
+
+=====================================
+File: ./subscribe_custom.py
+=====================================
+import time
+import struct
+import numpy as np
+from multiprocessing.shared_memory import SharedMemory
+
+SHM_NAME = "custom_ipc_shm"
+
+shm = SharedMemory(name=SHM_NAME, create=False)
+
+try:
+    latency_samples = []
+    collection_start_time = time.time()
+    sample_period = 10.0
+    last_seq = 0
+
+    print("Starting latency measurement for 10 seconds...")
+
+    while True:
+        # Spin-wait for new sequence number
+        seq = struct.unpack_from("Q", shm.buf, 0)[0]
+        if seq == last_seq:
+            continue
+        last_seq = seq
+
+        current_time = time.time()
+        t_send = struct.unpack_from("d", shm.buf, 8)[0]
+        latency = current_time - t_send
+
+        if current_time - collection_start_time <= sample_period:
+            latency_samples.append(latency)
+
+        elapsed = current_time - collection_start_time
+        if elapsed >= sample_period and len(latency_samples) > 0:
+            latency_array = np.array(latency_samples)
+            percentiles = [50, 75, 90, 95, 99]
+            stats = np.percentile(latency_array, percentiles)
+
+            print(f"\nLatency Statistics (from {len(latency_samples)} samples over {sample_period} seconds):")
+            print(f"  50th percentile (median): {stats[0]*1000:.3f} ms")
+            print(f"  75th percentile:          {stats[1]*1000:.3f} ms")
+            print(f"  90th percentile:          {stats[2]*1000:.3f} ms")
+            print(f"  95th percentile:          {stats[3]*1000:.3f} ms")
+            print(f"  99th percentile:          {stats[4]*1000:.3f} ms")
+            print(f"  Min latency:              {np.min(latency_array)*1000:.3f} ms")
+            print(f"  Max latency:              {np.max(latency_array)*1000:.3f} ms")
+            print(f"  Mean latency:             {np.mean(latency_array)*1000:.3f} ms")
+            print(f"  Std deviation:            {np.std(latency_array)*1000:.3f} ms")
+
+            latency_samples = []
+            collection_start_time = current_time
+            print(f"\nStarting next measurement cycle...")
+
+except KeyboardInterrupt:
+    print("\nStopping subscriber.")
+finally:
+    shm.close()
+
+
+=====================================
+File: ./subscriber.py
+=====================================
+import time
+import numpy as np
+import zenoh
+
+
+with zenoh.open(zenoh.Config()) as session:
+    latency_samples = []
+    collection_start_time = time.time()
+    sample_period = 10.0  # 10 seconds
+
+    def callback(sample: zenoh.Sample):
+        current_time = time.time()
+        b = sample.payload.to_bytes()
+        arr = np.frombuffer(b)
+        t_send = arr[0]
+        latency = current_time - t_send
+
+        # Collect samples during the 10-second window
+        if current_time - collection_start_time <= sample_period:
+            latency_samples.append(latency)
+
+    session.declare_subscriber("hoge", callback)
+
+    print("Starting latency measurement for 10 seconds...")
+
+    while True:
+        current_time = time.time()
+        elapsed = current_time - collection_start_time
+
+        if elapsed >= sample_period and len(latency_samples) > 0:
+            # Compute percentile statistics
+            latency_array = np.array(latency_samples)
+            percentiles = [50, 75, 90, 95, 99]
+            stats = np.percentile(latency_array, percentiles)
+
+            # Display results
+            print(f"\nLatency Statistics (from {len(latency_samples)} samples over {sample_period} seconds):")
+            print(f"  50th percentile (median): {stats[0]*1000:.3f} ms")
+            print(f"  75th percentile:          {stats[1]*1000:.3f} ms")
+            print(f"  90th percentile:          {stats[2]*1000:.3f} ms")
+            print(f"  95th percentile:          {stats[3]*1000:.3f} ms")
+            print(f"  99th percentile:          {stats[4]*1000:.3f} ms")
+            print(f"  Min latency:              {np.min(latency_array)*1000:.3f} ms")
+            print(f"  Max latency:              {np.max(latency_array)*1000:.3f} ms")
+            print(f"  Mean latency:             {np.mean(latency_array)*1000:.3f} ms")
+            print(f"  Std deviation:            {np.std(latency_array)*1000:.3f} ms")
+
+            # Reset for next collection period
+            latency_samples = []
+            collection_start_time = current_time
+            print(f"\nStarting next measurement cycle...")
+
+        time.sleep(0.1)
+
+
+
